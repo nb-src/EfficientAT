@@ -12,6 +12,7 @@ import numpy as np
 import sounddevice as sd
 import torch
 import torchaudio.transforms as T
+from pymicro_wakeword import MicroWakeWord, MicroWakeWordFeatures
 from torch import autocast
 
 from helpers.utils import NAME_TO_WIDTH, labels
@@ -23,6 +24,9 @@ from models.preprocess import AugmentMelSTFT
 SAMPLE_RATE = 32000
 SEGMENT_SIZE = 0.5
 WINDOW_SIZE = 5  # 2.5 seconds
+
+MWW_CONFIG = "hey_tama.json"
+MWW_COOLDOWN_S = 2.0
 
 torch.set_num_threads(3)
 
@@ -126,8 +130,34 @@ model.to(device)
 model.eval()
 
 
+class WakeWord:
+    def __init__(self):
+        self.resampler = T.Resample(
+            orig_freq=32000, new_freq=16000, lowpass_filter_width=6
+        ).to(device)
+        self.mww = MicroWakeWord.from_config(MWW_CONFIG)
+        self.mww_features = MicroWakeWordFeatures()
+        self.last_wake = float("-inf")
+
+    def new_block(self, waveform):
+        with torch.no_grad():
+            block = self.resampler(waveform)
+        block = block.squeeze(0).cpu().numpy()
+        block_int = (np.clip(block, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+
+        woke = False
+        for feats in self.mww_features.process_streaming(block_int):
+            if self.mww.process_streaming(feats):
+                now = time.monotonic()
+                if now - self.last_wake >= MWW_COOLDOWN_S:
+                    self.last_wake = now
+                    woke = True
+        return woke
+
+
 def main(device_id):
     args.device = device_id
+    ww = WakeWord()
     try:
         dev_sr = int(
             sd.query_devices(device=args.device, kind="input")["default_samplerate"]
@@ -143,7 +173,7 @@ def main(device_id):
             )
         else:
             resampler = T.Resample(
-                orig_freq=48000,
+                orig_freq=dev_sr,
                 new_freq=32000,
                 lowpass_filter_width=6,
             ).to(device)
@@ -163,6 +193,7 @@ def main(device_id):
                     with torch.no_grad():
                         waveform = resampler(waveform)
                 d.append(waveform)
+                print(ww.new_block(waveform))
 
                 while True:  # always empty queue
                     try:
@@ -170,11 +201,12 @@ def main(device_id):
                     except queue.Empty:
                         break
                     waveform = torch.from_numpy(new_block[None, :]).to(device)
-
                     if SAMPLE_RATE != dev_sr:
                         with torch.no_grad():
                             waveform = resampler(waveform)
                     d.append(waveform)
+                    print(ww.new_block(waveform))
+
                 audio_window = torch.cat(list(d), dim=1)
                 t0 = time.perf_counter()
                 preds = audio_tagging(audio_window)
@@ -191,6 +223,6 @@ if __name__ == "__main__":
 
         # Print audio tagging top probabilities
         print("************* Acoustic Event Detected: *****************")
-        for k in range(10):
+        for k in range(3):
             print(f"{labels[sorted_indexes[k]]}: {preds[sorted_indexes[k]]:.3f}")
         print("********************************************************")
