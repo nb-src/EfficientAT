@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """inspired by EfficientAT inference.py and soundevice plot mic example"""
 
+from silero_vad import load_silero_vad
+
+vad = load_silero_vad()
 import argparse
 import queue
 import sys
@@ -8,6 +11,7 @@ import time
 from collections import deque
 from contextlib import nullcontext
 
+import cactus
 import numpy as np
 import sounddevice as sd
 import torch
@@ -21,9 +25,12 @@ from models.ensemble import get_ensemble_model
 from models.mn.model import get_model as get_mobilenet
 from models.preprocess import AugmentMelSTFT
 
+WHISTLE = cactus.Whistle()
+COMMANDS = ["eat", "feed", "sleep", "rest", "play"]
+
 SAMPLE_RATE = 32000
-SEGMENT_SIZE = 0.5
-WINDOW_SIZE = 5  # 2.5 seconds
+SEGMENT_SIZE = 0.512  # silero needs 2 powers
+WINDOW_SIZE = 5  # ~2.5 seconds
 
 MWW_CONFIG = "hey_tama.json"
 MWW_COOLDOWN_S = 2.0
@@ -130,19 +137,21 @@ model.to(device)
 model.eval()
 
 
+def is_speech(waveform_16k):
+    x = waveform_16k.flatten()
+    x = x[: len(x) // 512 * 512]
+    probs = [vad(c, 16000).item() for c in x.reshape(-1, 512)]
+    return max(probs) > 0.5
+
+
 class WakeWord:
     def __init__(self):
-        self.resampler = T.Resample(
-            orig_freq=32000, new_freq=16000, lowpass_filter_width=6
-        ).to(device)
         self.mww = MicroWakeWord.from_config(MWW_CONFIG)
         self.mww_features = MicroWakeWordFeatures()
         self.last_wake = float("-inf")
 
-    def new_block(self, waveform):
-        with torch.no_grad():
-            block = self.resampler(waveform)
-        block = block.squeeze(0).cpu().numpy()
+    def new_block(self, waveform_16k):
+        block = waveform_16k.squeeze(0).cpu().numpy()
         block_int = (np.clip(block, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
         woke = False
@@ -156,6 +165,40 @@ class WakeWord:
 
 
 def main(device_id):
+    def voice_cmd_helper(waveform):
+        # TODO this code is terrible
+        nonlocal recording
+        nonlocal quiet_blocks
+        with torch.no_grad():
+            waveform_16k = resampler_16k(waveform)
+        if ww.new_block(waveform_16k) and not recording:  # wakeword model is stateful
+            recording = True
+            vad.reset_states()
+            record_buffer.append(waveform_16k)
+        elif recording:
+            record_buffer.append(waveform_16k)
+            if not is_speech(waveform_16k):
+                quiet_blocks += 1
+            else:
+                quiet_blocks = 0
+            if (
+                len(record_buffer) > 10 / SEGMENT_SIZE
+                or (quiet_blocks * SEGMENT_SIZE) > 0.8
+            ):  # max 10 seconds listening, 1.5 seconds quiet
+                quiet_blocks = 0
+                recording = False
+            if not recording:
+                print("stopped listening")
+                command_audio = (
+                    torch.cat(list(record_buffer), dim=1).squeeze(0).cpu().numpy()
+                )
+                command = WHISTLE.transcribe(
+                    command_audio, language="en", keywords=COMMANDS
+                )["text"]
+                if command:
+                    print("heard: ", command)
+                record_buffer.clear()
+
     args.device = device_id
     ww = WakeWord()
     try:
@@ -184,7 +227,14 @@ def main(device_id):
                 dtype="float32",
                 callback=audio_callback,
             )
+
+        resampler_16k = T.Resample(
+            orig_freq=32000, new_freq=16000, lowpass_filter_width=6
+        ).to(device)
         d = deque(maxlen=WINDOW_SIZE)
+        recording = False
+        quiet_blocks = 0
+        record_buffer = deque()
         with stream:
             while True:
                 new_block = q.get()
@@ -193,7 +243,7 @@ def main(device_id):
                     with torch.no_grad():
                         waveform = resampler(waveform)
                 d.append(waveform)
-                print(ww.new_block(waveform))
+                voice_cmd_helper(waveform)
 
                 while True:  # always empty queue
                     try:
@@ -205,8 +255,10 @@ def main(device_id):
                         with torch.no_grad():
                             waveform = resampler(waveform)
                     d.append(waveform)
-                    print(ww.new_block(waveform))
+                    voice_cmd_helper(waveform)
 
+                if recording:
+                    continue  # no inference if listening
                 audio_window = torch.cat(list(d), dim=1)
                 t0 = time.perf_counter()
                 preds = audio_tagging(audio_window)

@@ -48,7 +48,7 @@
               # CPU-only 
               pip install torch torchvision torchaudio \
                 --index-url https://download.pytorch.org/whl/cpu
-              pip install librosa sounddevice numpy matplotlib pymicro-wakeword
+              pip install librosa sounddevice numpy matplotlib pymicro-wakeword silero-vad cactus-compute
             else
               source .venv/bin/activate
             fi
