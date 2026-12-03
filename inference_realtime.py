@@ -195,9 +195,11 @@ def main(device_id):
                 command = WHISTLE.transcribe(
                     command_audio, language="en", keywords=COMMANDS
                 )["text"]
-                if command:
-                    print("heard: ", command)
+                # if command:
+                #     print("heard: ", command)
                 record_buffer.clear()
+                return command
+        return None
 
     args.device = device_id
     ww = WakeWord()
@@ -243,7 +245,7 @@ def main(device_id):
                     with torch.no_grad():
                         waveform = resampler(waveform)
                 d.append(waveform)
-                voice_cmd_helper(waveform)
+                yield [], recording, voice_cmd_helper(waveform)
 
                 while True:  # always empty queue
                     try:
@@ -255,26 +257,30 @@ def main(device_id):
                         with torch.no_grad():
                             waveform = resampler(waveform)
                     d.append(waveform)
-                    voice_cmd_helper(waveform)
+                    yield [], recording, voice_cmd_helper(waveform)
 
                 if recording:
+                    yield ([], True, None)
                     continue  # no inference if listening
                 audio_window = torch.cat(list(d), dim=1)
                 t0 = time.perf_counter()
                 preds = audio_tagging(audio_window)
                 # print(f"Inference time: {(time.perf_counter() - t0) * 1000:.1f} ms")
-                yield preds
+                yield (preds, False, None)
 
     except Exception as e:
         parser.exit(1, type(e).__name__ + ": " + str(e))
 
 
 if __name__ == "__main__":
-    for preds in main(device_id=None):
-        sorted_indexes = np.argsort(preds)[::-1]
-
+    for preds, listening, command in main(device_id=None):
         # Print audio tagging top probabilities
         print("************* Acoustic Event Detected: *****************")
-        for k in range(3):
-            print(f"{labels[sorted_indexes[k]]}: {preds[sorted_indexes[k]]:.3f}")
+        if len(preds) > 0:
+            sorted_indexes = np.argsort(preds)[::-1]
+            for k in range(3):
+                print(f"{labels[sorted_indexes[k]]}: {preds[sorted_indexes[k]]:.3f}")
+        print("********************************************************")
+        print("Listening: ", listening)
+        print("Command: ", command)
         print("********************************************************")
